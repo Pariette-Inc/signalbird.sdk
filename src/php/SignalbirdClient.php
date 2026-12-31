@@ -26,7 +26,7 @@ class SignalbirdClient
         private bool $throwOnError = false,
     ) {
         if ($domainKey === '') {
-            throw new SignalbirdException('Signalbird: anahtar boş.');
+            throw new SignalbirdException('Signalbird: anahtar boş.', 'NO_KEY');
         }
 
         /*
@@ -37,7 +37,8 @@ class SignalbirdClient
         if (! str_starts_with($domainKey, 'sb_secret_live_')) {
             throw new SignalbirdException(
                 'Signalbird: bu istemci GİZLİ domain anahtarı ister (sb_secret_live_…). '
-                . 'Açık anahtar (sb_public_live_…) yalnız tarayıcı ve mobil içindir.'
+                . 'Açık anahtar (sb_public_live_…) yalnız tarayıcı ve mobil içindir.',
+                'WRONG_KEY_TYPE',
             );
         }
 

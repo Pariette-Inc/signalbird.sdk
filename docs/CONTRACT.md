@@ -204,17 +204,22 @@ anlarda boşalır (31 Aralık 2026; kurallar `RadioLogBuffer` içindedir):
 | 100 satır | Toplu ucun sınırı. |
 | En eski satır 10 saniyeden yaşlı | Yeni satır yazılırken bakılır (`RadioLogBuffer::MAX_AGE_SECONDS`). Uzun süren komutlar için. |
 | İstek sonu | Monolog `close()`. |
-| Kuyruk işinin sonu | `SignalbirdServiceProvider` `JobProcessed`, `JobFailed`, `JobExceptionOccurred` ve `WorkerStopping` olaylarını dinler ve `SignalbirdLogHandler::flushAll()` çağırır. |
+| Kuyruk işinin sonu | `SignalbirdServiceProvider` `JobProcessed`, `JobFailed` ve `JobExceptionOccurred` olaylarını dinler ve `flushAll(false)` çağırır. |
+| İşçi dururken, iş zaman aşımına uğrayınca | `WorkerStopping` ve `JobTimedOut` olaylarında `flushAll()`. |
 
-Son satır olmadan önce uzun yaşayan kuyruk işçisinde (Horizon) bir işin
+Son iki satır olmadan önce uzun yaşayan kuyruk işçisinde (Horizon) bir işin
 satırları sonraki işe ya da işçi durana kadar bellekte kalıyordu (ölçüldü:
-beş gün). Zaman aşımıyla öldürülen (SIGKILL) işçide hiçbir olay gelmez:
-orada yalnız o ana kadar gitmemiş düşük seviyeli satırlar kaybolur; hata
-satırları yazıldıkları anda gitmiştir.
+beş gün). Hiçbir olay gelmeden öldürülen işçide (SIGKILL, bellek sınırı) o
+ana kadar gitmemiş satırlar kaybolur: bunlar düşük seviyeli satırlardır ve,
+Telsiz'e ulaşılamayan bekleme süresindeyse, hata satırlarıdır.
 
-`SignalbirdLogHandler::flushAll()` genel bir metottur: Laravel kuyruğu
-dışındaki uzun yaşayan süreçlerde (kendi döngünüz, Octane) işin sonunda
-çağrılır. Hiç kanal kurulmadıysa hiçbir şey yapmaz; istisna fırlatmaz.
+`SignalbirdLogHandler::flushAll(bool $force = true)` genel bir metottur:
+Laravel kuyruğu dışındaki uzun yaşayan süreçlerde (kendi döngünüz, Octane)
+işin sonunda çağrılır. Hiç kanal kurulmadıysa hiçbir şey yapmaz; istisna
+fırlatmaz. `$force = false` aşağıdaki bekleme süresine uyar.
+
+Olaylar olay dağıtıcısına bağlanır, kuyruk sürücüsüne değil: `sync`
+sürücüsünde de gelirler ve tampon o işin sonunda boşalır.
 
 Her satır `occurred_at` taşır (§1).
 
@@ -231,9 +236,18 @@ retlerde yeniden deneme yoktur. İstemcinin kendisi (`batch()`, `log()`)
 hiçbir durumda yeniden denemez.
 
 **Telsiz'e ulaşılamıyorsa.** Başarısız gönderimden sonra 30 saniye
-(`RadioLogBuffer::BACKOFF_SECONDS`) "hemen gönder" kuralları durur; satırlar
-birikir, 100 satırda ya da istek ve iş sonunda gider. Yoksa arka arkaya gelen
-her hata satırı ayrı bir zaman aşımı bekler ve isteği tutardı.
+(`RadioLogBuffer::BACKOFF_SECONDS`) "hemen gönder" kuralları (hata satırı,
+yaş) ve kuyruk işinin sonundaki boşaltma durur; satırlar birikir. Yoksa arka
+arkaya gelen her hata satırı ve biten her iş ayrı bir zaman aşımı bekler,
+isteği ve kuyruğu tutardı. 100 satır sınırı, istek sonu, işçinin durması, iş
+zaman aşımı ve elle `flush()` bu süreye bakmaz. Bedeli: "hata hemen gider"
+kuralı kesinti sırasında en çok 30 saniye gecikir.
+
+**Anahtar yoksa.** `SIGNALBIRD_DOMAIN_KEY` boşsa (`NO_KEY`) Telsiz bilerek
+kapalıdır: satırlar atılır, `error_log`'a hiçbir şey yazılmaz. İstemci başka
+bir sebeple kurulamıyorsa (`WRONG_KEY_TYPE`) bu süreç başına bir kez yazılır.
+`SignalbirdClient` kurucusu artık bu iki kodu istisnada taşır (diğer
+istemcilerle aynı).
 
 ---
 

@@ -99,10 +99,13 @@ class SignalbirdLogHandler extends AbstractProcessingHandler
      * Uzun yaşayan süreçte (kuyruk işçisi, kendi döngünüz) işin sonunda
      * çağırın. Laravel kuyruğu için gerekmez: servis sağlayıcı iş olaylarını
      * kendisi dinler. Hiç kanal kurulmadıysa hiçbir şey yapmaz.
+     *
+     * `$force = false`: Telsiz'e son 30 saniyede ulaşılamadıysa denemez,
+     * satırlar bekler. Çok sık çağırıyorsanız bunu kullanın.
      */
-    public static function flushAll(): void
+    public static function flushAll(bool $force = true): void
     {
-        RadioLogBuffer::flushAll();
+        RadioLogBuffer::flushAll($force);
     }
 
     public function __destruct()

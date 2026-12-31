@@ -36,6 +36,15 @@ namespace Signalbird\Sdk;
  * Paket gönderilemezse 30 saniye boyunca "hemen gönder" kuralları (1 ve 3)
  * durur; satırlar birikir ve 2 ya da 4 ile gider. Yoksa arka arkaya gelen her
  * hata satırı ayrı bir zaman aşımı bekler ve isteği dakikalarca tutardı.
+ * Kuyruk işinin sonundaki boşaltma da bu süreye uyar (`flushAll(false)`):
+ * yoksa kesinti boyunca her iş, bitince bir zaman aşımı beklerdi. İstek sonu,
+ * işçinin durması ve elle `flush()` süreye bakmaz.
+ *
+ * ── ANAHTAR YOKSA SESSİZDİR ───────────────────────────────────────────────
+ *
+ * `SIGNALBIRD_DOMAIN_KEY` boşsa (yerel geliştirme, testler) Telsiz bilerek
+ * kapalıdır: satırlar atılır, hiçbir şey yazılmaz. İstemci başka bir sebeple
+ * kurulamıyorsa (yanlış anahtar türü) bu süreç başına bir kez söylenir.
  */
 class RadioLogBuffer
 {
@@ -61,6 +70,9 @@ class RadioLogBuffer
      * @var \WeakMap<self, true>|null
      */
     private static ?\WeakMap $live = null;
+
+    /** "İstemci kurulamadı" süreç başına bir kez yazılır. */
+    private static bool $warnedNoClient = false;
 
     /** @var list<array<string, mixed>> */
     private array $events = [];
@@ -119,7 +131,7 @@ class RadioLogBuffer
         }
 
         // Telsiz'e az önce ulaşılamadı: her satırda yeniden beklemeyiz.
-        if ($this->failedAt !== null && $now - $this->failedAt < self::BACKOFF_SECONDS) {
+        if ($this->backingOff($now)) {
             return;
         }
 
@@ -129,12 +141,22 @@ class RadioLogBuffer
         }
     }
 
-    /** Bekleyen satırları gönderir. Asla istisna fırlatmaz. */
-    public function flush(): void
+    /**
+     * Bekleyen satırları gönderir. Asla istisna fırlatmaz.
+     *
+     * `$force = false`: Telsiz'e az önce ulaşılamadıysa (son 30 saniye)
+     * gönderim denenmez, satırlar tamponda kalır. Sık çağrılan yerler içindir
+     * (her kuyruk işinin sonu).
+     */
+    public function flush(bool $force = true): void
     {
         // Gönderim sırasında yazılan satır tamponda kalır, sonraki boşaltmada
         // gider. Burada yeniden gönderime girilseydi döngü sonsuz olabilirdi.
         if ($this->sending || $this->events === []) {
+            return;
+        }
+
+        if (! $force && $this->backingOff($this->now())) {
             return;
         }
 
@@ -163,8 +185,9 @@ class RadioLogBuffer
     /**
      * Yaşayan bütün tamponları boşaltır. Kuyruk işinin sonunda çağrılır.
      * Hiç tampon yoksa hiçbir şey yapmaz; asla istisna fırlatmaz.
+     * `$force` için `flush()` açıklamasına bakın.
      */
-    public static function flushAll(): void
+    public static function flushAll(bool $force = true): void
     {
         if (self::$live === null) {
             return;
@@ -179,7 +202,7 @@ class RadioLogBuffer
 
         foreach ($buffers as $buffer) {
             try {
-                $buffer->flush();
+                $buffer->flush($force);
             } catch (\Throwable) {
                 // Bir tamponun hatası diğerlerini durdurmaz.
             }
@@ -197,7 +220,10 @@ class RadioLogBuffer
 
         if ($outcome['code'] !== null) {
             $this->failedAt = $this->now();
-            $this->report($chunk, count($chunk), $outcome['code']);
+
+            if (! $outcome['silent']) {
+                $this->report($chunk, count($chunk), $outcome['code']);
+            }
 
             return;
         }
@@ -233,32 +259,47 @@ class RadioLogBuffer
      * Paketi bir kez gönderir.
      *
      * @param  list<array<string, mixed>>  $chunk
-     * @return array{code: ?string, retryable: bool, results: array<int|string, mixed>}  `code` null ise istek sunucuya ulaştı ve kabul edildi.
+     * @return array{code: ?string, retryable: bool, silent: bool, results: array<int|string, mixed>}  `code` null ise istek sunucuya ulaştı ve kabul edildi.
      */
     private function attempt(array $chunk): array
     {
-        try {
-            $result = $this->sender !== null
-                ? ($this->sender)($chunk)
-                : app(SignalbirdClient::class)->batch($chunk);
-        } catch (\Throwable $e) {
-            // `throwOnError` açık bir istemci ya da çözülemeyen konteyner.
-            $code = $e instanceof SignalbirdException ? ($e->getErrorCode() ?? 'UNKNOWN') : 'EXCEPTION';
+        $failed = fn (string $code, bool $retryable = false, bool $silent = false) => [
+            'code' => $code, 'retryable' => $retryable, 'silent' => $silent, 'results' => [],
+        ];
 
-            return ['code' => $code, 'retryable' => false, 'results' => []];
+        $sender = $this->sender;
+
+        if ($sender === null) {
+            try {
+                $client = app(SignalbirdClient::class);
+            } catch (\Throwable $e) {
+                // Boş anahtar: Telsiz bilerek kapalı, sessiz. Başka sebep
+                // (yanlış anahtar türü, Laravel yok) bir kez söylenir.
+                $code = $e instanceof SignalbirdException ? ($e->getErrorCode() ?? 'NO_CLIENT') : 'NO_CLIENT';
+                $silent = $code === 'NO_KEY' || self::$warnedNoClient;
+                self::$warnedNoClient = self::$warnedNoClient || $code !== 'NO_KEY';
+
+                return $failed($code, false, $silent);
+            }
+
+            $sender = fn (array $events) => $client->batch($events);
+        }
+
+        try {
+            $result = $sender($chunk);
+        } catch (\Throwable $e) {
+            // `throwOnError` açık bir istemci.
+            return $failed($e instanceof SignalbirdException ? ($e->getErrorCode() ?? 'UNKNOWN') : 'EXCEPTION');
         }
 
         if (is_array($result) && ($result['ok'] ?? true) === false) {
-            return [
-                'code' => (string) ($result['code'] ?? 'UNKNOWN'),
-                'retryable' => ($result['retryable'] ?? false) === true,
-                'results' => [],
-            ];
+            return $failed((string) ($result['code'] ?? 'UNKNOWN'), ($result['retryable'] ?? false) === true);
         }
 
         return [
             'code' => null,
             'retryable' => false,
+            'silent' => false,
             'results' => is_array($result) && is_array($result['results'] ?? null) ? $result['results'] : [],
         ];
     }
@@ -306,6 +347,11 @@ class RadioLogBuffer
             array_keys($counts),
             $counts,
         ));
+    }
+
+    private function backingOff(float $now): bool
+    {
+        return $this->failedAt !== null && $now - $this->failedAt < self::BACKOFF_SECONDS;
     }
 
     private function now(): float

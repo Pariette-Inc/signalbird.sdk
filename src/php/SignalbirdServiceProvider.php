@@ -126,6 +126,11 @@ class SignalbirdServiceProvider extends ServiceProvider
      * bellekte kalır (ölçüldü: günlerce). Her işin sonunda ve işçi dururken
      * bütün tamponlar boşaltılır.
      *
+     * İş sonundaki boşaltma "yumuşaktır" (`flushAll(false)`): Telsiz'e az önce
+     * ulaşılamadıysa 30 saniye denenmez. Yoksa kesinti boyunca her iş, bitince
+     * bir zaman aşımı bekler ve kuyruk yavaşlardı. İşçi dururken ve iş zaman
+     * aşımına uğrayınca son şans olduğu için her zaman denenir.
+     *
      * Olay adları metindir: kuyruk paketi kurulu değilse sınıf yüklenmez, olay
      * da hiç gelmez. `RadioLogBuffer` Monolog'a bağlı değildir ve log kanalı
      * hiç kurulmadıysa `flushAll()` hiçbir şey yapmaz; istisna fırlatmaz.
@@ -136,17 +141,29 @@ class SignalbirdServiceProvider extends ServiceProvider
             return;
         }
 
-        $flush = static function (): void {
-            RadioLogBuffer::flushAll();
+        $afterJob = static function (): void {
+            RadioLogBuffer::flushAll(false);
         };
 
         foreach ([
             'Illuminate\\Queue\\Events\\JobProcessed',
             'Illuminate\\Queue\\Events\\JobFailed',
             'Illuminate\\Queue\\Events\\JobExceptionOccurred',
-            'Illuminate\\Queue\\Events\\WorkerStopping',
         ] as $event) {
-            $this->app['events']->listen($event, $flush);
+            $this->app['events']->listen($event, $afterJob);
+        }
+
+        // Son şans olan anlar: işçi duruyor ya da iş zaman aşımına uğradı
+        // (Laravel `JobTimedOut` olayından hemen sonra işçiyi öldürür).
+        $lastChance = static function (): void {
+            RadioLogBuffer::flushAll();
+        };
+
+        foreach ([
+            'Illuminate\\Queue\\Events\\WorkerStopping',
+            'Illuminate\\Queue\\Events\\JobTimedOut',
+        ] as $event) {
+            $this->app['events']->listen($event, $lastChance);
         }
     }
 }

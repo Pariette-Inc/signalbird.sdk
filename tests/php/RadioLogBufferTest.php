@@ -4,7 +4,10 @@ namespace Signalbird\Sdk\Tests;
 
 use PHPUnit\Framework\TestCase;
 use Signalbird\Sdk\RadioLogBuffer;
+use Signalbird\Sdk\SignalbirdClient;
 use Signalbird\Sdk\SignalbirdException;
+
+require_once __DIR__ . '/Support/app_stub.php';
 
 /**
  * Log tamponu: satır ne zaman gider, gönderilemezse ne olur.
@@ -27,10 +30,24 @@ class RadioLogBufferTest extends TestCase
     /** @var list<mixed> Sıradaki gönderimlerin sonucu; boşsa hepsi kabul edilir. */
     private array $answers = [];
 
+    /** @var (callable(?string): mixed)|null `app()` taklidi (Support/app_stub.php). */
+    public static $resolver = null;
+
     protected function setUp(): void
     {
         // Önceki testten kalan tamponlar `flushAll()` sayımını bozmasın.
         gc_collect_cycles();
+
+        // "İstemci kurulamadı" uyarısı süreç başına bir kezdir; her test temiz başlar.
+        (new \ReflectionProperty(RadioLogBuffer::class, 'warnedNoClient'))->setValue(null, false);
+    }
+
+    /** Varsayılan gönderenle (konteynerden istemci) çalışan tampon. */
+    private function containerBuffer(): RadioLogBuffer
+    {
+        return new RadioLogBuffer(null, fn () => $this->now, function (string $line) {
+            $this->reported[] = $line;
+        });
     }
 
     private function buffer(): RadioLogBuffer
@@ -305,5 +322,99 @@ class RadioLogBufferTest extends TestCase
 
         $buffer->flush();
         $this->assertSame([['ilk'], ['gönderim sırasında']], $sent);
+    }
+
+    /**
+     * Kuyruk işinin sonundaki boşaltma bekleme süresine uyar: Telsiz kesintisinde
+     * her iş bitince bir zaman aşımı beklemez. İşçi dururken yine de denenir.
+     */
+    public function test_is_sonu_bosaltmasi_bekleme_suresine_uyar(): void
+    {
+        $failed = ['accepted' => 0, 'total' => 1, 'results' => [], 'ok' => false, 'code' => 'NETWORK_ERROR', 'retryable' => false];
+        $this->answers = [$failed];
+        $buffer = $this->buffer();
+
+        $buffer->add($this->line('info', 'birinci iş'));
+        RadioLogBuffer::flushAll(false);
+        $this->assertCount(1, $this->sent, 'İlk iş sonu dener.');
+
+        $this->now += 5;
+        $buffer->add($this->line('info', 'ikinci iş'));
+        RadioLogBuffer::flushAll(false);
+        $this->assertCount(1, $this->sent, 'Bekleme süresinde iş sonu denemez.');
+        $this->assertSame(1, $buffer->count(), 'Satır atılmaz, bekler.');
+
+        $this->now += 30;
+        $buffer->add($this->line('info', 'üçüncü iş'));
+        RadioLogBuffer::flushAll(false);
+        $this->assertCount(2, $this->sent, 'Süre dolunca iş sonu yine dener.');
+        $this->assertSame(['ikinci iş', 'üçüncü iş'], array_column($this->sent[1], 'message'));
+
+        // İşçi duruyor: bekleme süresine bakılmaz.
+        $this->answers = [$failed];
+        $buffer->add($this->line('info', 'dördüncü iş'));
+        RadioLogBuffer::flushAll(false);
+        $buffer->add($this->line('info', 'beşinci iş'));
+        RadioLogBuffer::flushAll(false);
+        $this->assertCount(3, $this->sent);
+        RadioLogBuffer::flushAll();
+        $this->assertCount(4, $this->sent);
+    }
+
+    /** Varsayılan yol: istemci konteynerden çözülür ve satır `batch()` ile gider. */
+    public function test_varsayilan_gonderen_konteynerdeki_istemciyi_kullanir(): void
+    {
+        $client = new class ('sb_secret_live_'.str_repeat('x', 32)) extends SignalbirdClient {
+            public array $posts = [];
+
+            protected function post(string $path, array $payload): array
+            {
+                $this->posts[] = $payload['events'];
+
+                return ['ok' => true, 'accepted' => count($payload['events']), 'total' => count($payload['events']), 'results' => []];
+            }
+        };
+        self::$resolver = fn (?string $abstract) => $abstract === SignalbirdClient::class ? $client : null;
+
+        $buffer = $this->containerBuffer();
+        $buffer->add($this->line('error', 'ödeme düştü') + ['occurred_at' => '2026-12-31T08:43:10.250Z']);
+
+        $this->assertCount(1, $client->posts);
+        $this->assertSame('ödeme düştü', $client->posts[0][0]['message']);
+        $this->assertSame('2026-12-31T08:43:10.250Z', $client->posts[0][0]['occurred_at']);
+        $this->assertSame([], $this->reported);
+    }
+
+    /**
+     * Anahtar boşsa Telsiz bilerek kapalıdır (yerel geliştirme, testler):
+     * satırlar atılır, hiçbir şey yazılmaz, uygulama sürer.
+     */
+    public function test_anahtar_bossa_sessizdir(): void
+    {
+        self::$resolver = fn () => new SignalbirdClient('');
+
+        $buffer = $this->containerBuffer();
+        $buffer->add($this->line('error'));
+        $buffer->add($this->line('info'));
+        $buffer->flush();
+
+        $this->assertSame([], $this->reported);
+        $this->assertSame(0, $buffer->count());
+    }
+
+    /** Yanlış anahtar türü bir kurulum hatasıdır: süreç başına bir kez söylenir. */
+    public function test_istemci_kurulamazsa_bir_kez_soylenir(): void
+    {
+        self::$resolver = fn () => new SignalbirdClient('sb_public_live_'.str_repeat('x', 32));
+
+        $buffer = $this->containerBuffer();
+        $buffer->add($this->line('error'));
+        $buffer->flush();
+        $buffer->add($this->line('info'));
+        $buffer->flush();
+        $this->containerBuffer()->add($this->line('critical'));
+
+        $this->assertCount(1, $this->reported);
+        $this->assertStringContainsString('WRONG_KEY_TYPE', $this->reported[0]);
     }
 }
