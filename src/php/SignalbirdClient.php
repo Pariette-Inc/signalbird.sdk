@@ -84,8 +84,16 @@ class SignalbirdClient
      * ile düşürür. Kırpma ve istisna dönüşümü bu yüzden burada da yapılır -
      * `SignalbirdLogHandler` her şeyi bu yoldan gönderir.
      *
-     * @param  array<int, array{key: string, message: string, level?: string, context?: array}>  $events
-     * @return array{accepted: int, total: int, results: array}
+     * Her satır isteğe bağlı `occurred_at` taşıyabilir (olayın kendi zamanı,
+     * ISO 8601 metin ya da tarih nesnesi). Satırlar biriktirilip sonra
+     * gönderiliyorsa verin: sunucu yoksa alındığı anı yazar.
+     *
+     * İstek tümüyle başarısızsa sonuçta `ok: false` ve `code` da döner.
+     * `retryable: true` isteğin sunucuya hiç ulaşmadığını söyler (ad
+     * çözülemedi, bağlantı kurulamadı): yeniden göndermek çift kayıt üretmez.
+     *
+     * @param  array<int, array{key: string, message: string, level?: string, context?: array, occurred_at?: \DateTimeInterface|string|null}>  $events
+     * @return array{accepted: int, total: int, results: array, ok: bool, code?: string, retryable?: bool}
      */
     public function batch(array $events): array
     {
@@ -96,16 +104,25 @@ class SignalbirdClient
                 'level' => $event['level'] ?? null,
                 'context' => RadioPayload::context($event['context'] ?? null),
                 'source' => $event['source'] ?? $this->source,
+                'occurred_at' => RadioPayload::occurredAt($event['occurred_at'] ?? null),
             ], fn ($value) => $value !== null);
         }, array_slice($events, 0, 100));
 
         $response = $this->post('/v1/radio/log/batch', ['events' => $payload]);
 
-        return [
+        $result = [
             'accepted' => (int) ($response['accepted'] ?? 0),
             'total' => (int) ($response['total'] ?? count($events)),
             'results' => $response['results'] ?? [],
+            'ok' => ($response['ok'] ?? true) !== false,
         ];
+
+        if (! $result['ok']) {
+            $result['code'] = (string) ($response['code'] ?? 'UNKNOWN');
+            $result['retryable'] = ($response['retryable'] ?? false) === true;
+        }
+
+        return $result;
     }
 
     /**
@@ -149,10 +166,12 @@ class SignalbirdClient
     }
 
     /**
+     * `protected`: testler cURL yerine sahte yanıt dönebilsin diye. Yüzey değildir.
+     *
      * @param  array<string, mixed>  $payload
      * @return array<string, mixed>
      */
-    private function post(string $path, array $payload): array
+    protected function post(string $path, array $payload): array
     {
         $handle = curl_init($this->baseUrl . $path);
         $sdkHeaders = [];
@@ -177,6 +196,7 @@ class SignalbirdClient
         $body = curl_exec($handle);
         $status = (int) curl_getinfo($handle, CURLINFO_HTTP_CODE);
         $error = curl_error($handle);
+        $errno = curl_errno($handle);
         curl_close($handle);
 
         SdkVersion::note($sdkHeaders);
@@ -186,7 +206,13 @@ class SignalbirdClient
                 throw new SignalbirdException("Signalbird: bağlanılamadı ({$error})", 'NETWORK_ERROR', 0);
             }
 
-            return ['ok' => false, 'code' => 'NETWORK_ERROR'];
+            // `retryable`: yalnız istek sunucuya HİÇ ulaşmadıysa. Zaman aşımı
+            // buraya girmez: sunucu kaydı yazmış olabilir.
+            return [
+                'ok' => false,
+                'code' => 'NETWORK_ERROR',
+                'retryable' => in_array($errno, [CURLE_COULDNT_RESOLVE_HOST, CURLE_COULDNT_CONNECT], true),
+            ];
         }
 
         $decoded = json_decode((string) $body, true) ?: [];

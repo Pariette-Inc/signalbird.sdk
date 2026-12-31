@@ -55,6 +55,21 @@ varsayılanı** geçerlidir - istemci burada bir varsayılan uydurmaz.
 Kanal YALNIZ gövdedeki `key` alanından okunur; Telsiz uçları
 `X-Signalbird-Module-Key` başlığına bakmaz.
 
+`occurred_at` isteğe bağlıdır (31 Aralık 2026): olayın istemcideki zamanı,
+ISO 8601 tarih ve saat (`2026-12-31T08:43:10.250Z`; saat dilimi yoksa UTC
+sayılır). Toplu uçta her satır kendi değerini taşır. Kayıtları biriktirip
+sonra gönderen her istemci bu alanı göndermelidir; yoksa sunucu alındığı anı
+yazar ve panel olayı yanlış saatte gösterir. Sunucu değeri yalnız en çok 5
+dakika ileride ve en çok 7 gün eskiyse kullanır; pencere dışı ya da okunamayan
+değer kaydı düşürmez (422 dönmez), zaman alındığı an olur. Alanı tanımayan
+eski sunucu onu yok sayar.
+
+Gönderen diller: PHP (`SignalbirdClient::batch` satırındaki `occurred_at`,
+metin ya da tarih nesnesi; `SignalbirdLogHandler` her satırda Monolog kaydının
+zamanını gönderir). `log()` tek kaydı hemen yolladığı için alanı göndermez.
+Node, tarayıcı (kuyruğu vardır), Python, Go, .NET, Swift ve Kotlin henüz
+göndermiyor.
+
 ## 1.1 Kanalı bağlama (`radio()`) - sözdizimi şekeri
 
 ```php
@@ -171,6 +186,54 @@ Kısmi başarı normaldir (kota tam ortada dolabilir). Yanıt tek bir durum değ
 indeks → sonuç eşlemesidir. İstemci başarısız satırları yeniden denemez:
 yeniden deneme kararı çağıranındır, çünkü aynı logu iki kez yazmak da bir
 maliyettir.
+
+İstek tümüyle başarısızsa PHP `batch()` sonucu eski anahtarlara
+(`accepted`, `total`, `results`) ek olarak `ok: false` ve `code` taşır.
+`retryable: true` yalnız isteğin sunucuya **hiç ulaşmadığı** kesinse döner
+(ad çözülemedi, bağlantı kurulamadı; cURL 6 ve 7). Zaman aşımı ve 5xx
+`retryable` değildir: kayıt yazılmış olabilir.
+
+### 7.1 PHP log kanalı (`SignalbirdLogHandler`) - tampon ne zaman boşalır
+
+Monolog kanalı satırları biriktirir ve `batch()` ile gönderir. Tampon şu
+anlarda boşalır (31 Aralık 2026; kurallar `RadioLogBuffer` içindedir):
+
+| An | Açıklama |
+|---|---|
+| `error` ya da `critical` satır | Hemen. Hata tamponda beklemez; bekleyen düşük seviyeli satırlar da aynı pakette gider. |
+| 100 satır | Toplu ucun sınırı. |
+| En eski satır 10 saniyeden yaşlı | Yeni satır yazılırken bakılır (`RadioLogBuffer::MAX_AGE_SECONDS`). Uzun süren komutlar için. |
+| İstek sonu | Monolog `close()`. |
+| Kuyruk işinin sonu | `SignalbirdServiceProvider` `JobProcessed`, `JobFailed`, `JobExceptionOccurred` ve `WorkerStopping` olaylarını dinler ve `SignalbirdLogHandler::flushAll()` çağırır. |
+
+Son satır olmadan önce uzun yaşayan kuyruk işçisinde (Horizon) bir işin
+satırları sonraki işe ya da işçi durana kadar bellekte kalıyordu (ölçüldü:
+beş gün). Zaman aşımıyla öldürülen (SIGKILL) işçide hiçbir olay gelmez:
+orada yalnız o ana kadar gitmemiş düşük seviyeli satırlar kaybolur; hata
+satırları yazıldıkları anda gitmiştir.
+
+`SignalbirdLogHandler::flushAll()` genel bir metottur: Laravel kuyruğu
+dışındaki uzun yaşayan süreçlerde (kendi döngünüz, Octane) işin sonunda
+çağrılır. Hiç kanal kurulmadıysa hiçbir şey yapmaz; istisna fırlatmaz.
+
+Her satır `occurred_at` taşır (§1).
+
+**Gönderilemeyen paket.** Kanal uygulamayı asla düşürmez. Paket
+gönderilemezse PHP'nin `error_log`'una tek satır yazılır: kaç satır, hangi
+seviyeler, hangi kod. Mesaj gövdesi ve bağlam yazılmaz. Sunucunun yazmadığı
+satırlar (kota gibi) da aynı biçimde söylenir; kapatılmış kanal
+(`MODULE_KEY_DISABLED`) kayıp sayılmaz.
+
+**Yeniden deneme: tek ve dar istisna.** Kanal paketi yalnız `retryable: true`
+ise ve yalnız **bir kez** yeniden gönderir: istek sunucuya ulaşmadığı için
+çift kayıt ve çift alarm olamaz. Zaman aşımında, 5xx'te ve satır düzeyindeki
+retlerde yeniden deneme yoktur. İstemcinin kendisi (`batch()`, `log()`)
+hiçbir durumda yeniden denemez.
+
+**Telsiz'e ulaşılamıyorsa.** Başarısız gönderimden sonra 30 saniye
+(`RadioLogBuffer::BACKOFF_SECONDS`) "hemen gönder" kuralları durur; satırlar
+birikir, 100 satırda ya da istek ve iş sonunda gider. Yoksa arka arkaya gelen
+her hata satırı ayrı bir zaman aşımı bekler ve isteği tutardı.
 
 ---
 

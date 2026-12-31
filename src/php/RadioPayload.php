@@ -64,6 +64,24 @@ final class RadioPayload
         return self::walk($context, 0);
     }
 
+    /**
+     * Olayın zamanı, sunucunun okuduğu biçimde: ISO 8601, UTC, milisaniyeli
+     * (`2026-12-31T08:43:10.250Z`). Tarih nesnesi çevrilir; metin olduğu gibi
+     * gider (sunucu okuyamazsa alındığı anı yazar, kaydı düşürmez).
+     */
+    public static function occurredAt(\DateTimeInterface|string|null $at): ?string
+    {
+        if ($at instanceof \DateTimeInterface) {
+            return \DateTimeImmutable::createFromInterface($at)
+                ->setTimezone(new \DateTimeZone('UTC'))
+                ->format('Y-m-d\TH:i:s.v\Z');
+        }
+
+        $at = $at === null ? '' : trim($at);
+
+        return $at === '' ? null : $at;
+    }
+
     /** @return array{class: string, message: string, code: int|string, file: string, line: int, trace: list<string>, previous?: array} */
     public static function throwable(\Throwable $e, int $depth = 0): array
     {

@@ -20,52 +20,60 @@ use Monolog\LogRecord;
  * Sonra `LOG_STACK=single,signalbird`. Mevcut `Log::error()` satırları
  * değişmeden çalışır; ayrı bir çağrı yazılmaz.
  *
- * ── TOPLANIR, İSTEK SONUNDA TEK SEFERDE GİDER ─────────────────────────────
+ * ── TOPLANIR, AMA BEKLETİLMEZ ─────────────────────────────────────────────
  *
  * Her satırı anında POST etmek, tek bir isteği onlarca HTTP çağrısına
  * çevirirdi: `debug` seviyesinde bu, sayfanın kendisinden uzun sürer.
- * Kayıtlar bellekte birikir ve istek biterken `batch()` ile tek çağrıda
- * gönderilir (Monolog `close()`'u kapanışta çağırır).
+ * Kayıtlar bellekte birikir ve `batch()` ile tek çağrıda gider. Tampon şu
+ * anlarda boşalır (kurallar `RadioLogBuffer` içindedir):
  *
- * Arka plan iş parçacığı YOKTUR (SDK kuralı): gönderim yine aynı istek
- * içinde, ama bir kez olur. Tampon 100'e ulaşırsa erken boşalır - Telsiz'in
- * toplu ucu bir çağrıda en fazla 100 olay alır.
+ *   1. `error` ve üstü satırda: hemen. Hata tamponda beklemez.
+ *   2. Tampon 100 satıra ulaşınca (toplu ucun sınırı).
+ *   3. Yeni satır yazılırken en eski satır 10 saniyeden yaşlıysa.
+ *   4. İstek biterken (Monolog `close()`'u kapanışta çağırır).
+ *   5. Her kuyruk işinin sonunda: `SignalbirdServiceProvider` iş olaylarını
+ *      dinler ve `flushAll()` çağırır. Kuyruk işçisi uzun yaşar, "istek sonu"
+ *      yoktur; bu olmadan bir işin satırları günlerce bellekte kalıyordu.
  *
- * ── HATA YUTULUR ──────────────────────────────────────────────────────────
+ * Her satır kendi zamanını taşır (`occurred_at`, Monolog kaydının zamanı):
+ * tampon geç boşalsa da panel olayın olduğu saati gösterir.
+ *
+ * Arka plan iş parçacığı YOKTUR (SDK kuralı): gönderim yine aynı süreçte olur.
+ *
+ * ── HATA YUTULUR AMA SÖYLENİR ─────────────────────────────────────────────
  *
  * Log gönderememek, asıl işin (ödeme, kayıt) çökmesi için geçerli bir sebep
- * değildir. `SignalbirdClient` zaten `throwOnError=false` ile kurulur; burada
- * ayrıca yakalanır ki istemci fırlatacak biçimde kurulmuş olsa bile kapanış
- * sırasında istek patlamasın.
+ * değildir: bu sınıf asla istisna fırlatmaz. Gönderilemeyen paket için PHP'nin
+ * `error_log`'una tek satır yazılır (sayı, seviye, kod; mesaj gövdesi yok).
  */
 class SignalbirdLogHandler extends AbstractProcessingHandler
 {
-    /** Telsiz'in toplu ucunun tek çağrıda aldığı en fazla olay. */
-    private const FLUSH_AT = 100;
+    private RadioLogBuffer $buffer;
 
-    /** @var list<array{key: string, message: string, level: string, context: ?array}> */
-    private array $buffer = [];
-
+    /**
+     * `key`, `level`, `bubble` adları `config/logging.php` içindeki `with`
+     * dizisinden adla gelir; değiştirilmez. `$buffer` testler içindir.
+     */
     public function __construct(
         private string $key = 'laravel',
         int|string|Level $level = Level::Error,
         bool $bubble = true,
+        ?RadioLogBuffer $buffer = null,
     ) {
         parent::__construct($level, $bubble);
+
+        $this->buffer = $buffer ?? new RadioLogBuffer();
     }
 
     protected function write(LogRecord $record): void
     {
-        $this->buffer[] = [
+        $this->buffer->add([
             'key' => $this->key,
             'message' => $record->message,
             'level' => $this->mapLevel($record->level),
             'context' => $record->context ?: null,
-        ];
-
-        if (count($this->buffer) >= self::FLUSH_AT) {
-            $this->flush();
-        }
+            'occurred_at' => RadioPayload::occurredAt($record->datetime),
+        ]);
     }
 
     /** Monolog kapanışta çağırır; `Log::` kullanan her istekte bir kez çalışır. */
@@ -76,22 +84,25 @@ class SignalbirdLogHandler extends AbstractProcessingHandler
         parent::close();
     }
 
+    /** Bekleyen satırları şimdi gönderir. Asla istisna fırlatmaz. */
     public function flush(): void
     {
-        if ($this->buffer === []) {
-            return;
+        // Kurucu yarıda kaldıysa (geçersiz seviye) tampon yoktur.
+        if (isset($this->buffer)) {
+            $this->buffer->flush();
         }
+    }
 
-        // Tampon ÖNCE boşaltılır: gönderim patlarsa aynı satırlar bir daha
-        // denenmesin. Kaybolan log, sonsuz döngüde tekrarlanan logdan iyidir.
-        $events = $this->buffer;
-        $this->buffer = [];
-
-        try {
-            app(SignalbirdClient::class)->batch($events);
-        } catch (\Throwable) {
-            // Sessiz: log gönderememek isteği öldürmez.
-        }
+    /**
+     * Yaşayan BÜTÜN log kanallarının tamponunu boşaltır.
+     *
+     * Uzun yaşayan süreçte (kuyruk işçisi, kendi döngünüz) işin sonunda
+     * çağırın. Laravel kuyruğu için gerekmez: servis sağlayıcı iş olaylarını
+     * kendisi dinler. Hiç kanal kurulmadıysa hiçbir şey yapmaz.
+     */
+    public static function flushAll(): void
+    {
+        RadioLogBuffer::flushAll();
     }
 
     public function __destruct()

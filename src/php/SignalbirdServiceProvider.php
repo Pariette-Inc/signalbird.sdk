@@ -111,10 +111,42 @@ class SignalbirdServiceProvider extends ServiceProvider
             );
         });
 
+        $this->flushLogsAfterEachJob();
+
         if ($this->app->runningInConsole()) {
             $this->publishes([
                 __DIR__ . '/../../config/signalbird.php' => config_path('signalbird.php'),
             ], 'signalbird-config');
+        }
+    }
+
+    /**
+     * Kuyruk işçisi uzun yaşar: "istek sonu" yoktur. Log kanalının tamponu
+     * dinlenmezse bir işin satırları sonraki işe ya da işçi durana kadar
+     * bellekte kalır (ölçüldü: günlerce). Her işin sonunda ve işçi dururken
+     * bütün tamponlar boşaltılır.
+     *
+     * Olay adları metindir: kuyruk paketi kurulu değilse sınıf yüklenmez, olay
+     * da hiç gelmez. `RadioLogBuffer` Monolog'a bağlı değildir ve log kanalı
+     * hiç kurulmadıysa `flushAll()` hiçbir şey yapmaz; istisna fırlatmaz.
+     */
+    private function flushLogsAfterEachJob(): void
+    {
+        if (! $this->app->bound('events')) {
+            return;
+        }
+
+        $flush = static function (): void {
+            RadioLogBuffer::flushAll();
+        };
+
+        foreach ([
+            'Illuminate\\Queue\\Events\\JobProcessed',
+            'Illuminate\\Queue\\Events\\JobFailed',
+            'Illuminate\\Queue\\Events\\JobExceptionOccurred',
+            'Illuminate\\Queue\\Events\\WorkerStopping',
+        ] as $event) {
+            $this->app['events']->listen($event, $flush);
         }
     }
 }
