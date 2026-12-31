@@ -111,10 +111,59 @@ class SignalbirdServiceProvider extends ServiceProvider
             );
         });
 
+        $this->flushLogsAfterEachJob();
+
         if ($this->app->runningInConsole()) {
             $this->publishes([
                 __DIR__ . '/../../config/signalbird.php' => config_path('signalbird.php'),
             ], 'signalbird-config');
+        }
+    }
+
+    /**
+     * Kuyruk işçisi uzun yaşar: "istek sonu" yoktur. Log kanalının tamponu
+     * dinlenmezse bir işin satırları sonraki işe ya da işçi durana kadar
+     * bellekte kalır (ölçüldü: günlerce). Her işin sonunda ve işçi dururken
+     * bütün tamponlar boşaltılır.
+     *
+     * İş sonundaki boşaltma "yumuşaktır" (`flushAll(false)`): Telsiz'e az önce
+     * ulaşılamadıysa 30 saniye denenmez. Yoksa kesinti boyunca her iş, bitince
+     * bir zaman aşımı bekler ve kuyruk yavaşlardı. İşçi dururken ve iş zaman
+     * aşımına uğrayınca son şans olduğu için her zaman denenir.
+     *
+     * Olay adları metindir: kuyruk paketi kurulu değilse sınıf yüklenmez, olay
+     * da hiç gelmez. `RadioLogBuffer` Monolog'a bağlı değildir ve log kanalı
+     * hiç kurulmadıysa `flushAll()` hiçbir şey yapmaz; istisna fırlatmaz.
+     */
+    private function flushLogsAfterEachJob(): void
+    {
+        if (! $this->app->bound('events')) {
+            return;
+        }
+
+        $afterJob = static function (): void {
+            RadioLogBuffer::flushAll(false);
+        };
+
+        foreach ([
+            'Illuminate\\Queue\\Events\\JobProcessed',
+            'Illuminate\\Queue\\Events\\JobFailed',
+            'Illuminate\\Queue\\Events\\JobExceptionOccurred',
+        ] as $event) {
+            $this->app['events']->listen($event, $afterJob);
+        }
+
+        // Son şans olan anlar: işçi duruyor ya da iş zaman aşımına uğradı
+        // (Laravel `JobTimedOut` olayından hemen sonra işçiyi öldürür).
+        $lastChance = static function (): void {
+            RadioLogBuffer::flushAll();
+        };
+
+        foreach ([
+            'Illuminate\\Queue\\Events\\WorkerStopping',
+            'Illuminate\\Queue\\Events\\JobTimedOut',
+        ] as $event) {
+            $this->app['events']->listen($event, $lastChance);
         }
     }
 }

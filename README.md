@@ -269,6 +269,21 @@ gibi çalışır; tek satır kod yazmadan Telsiz'e düşerler. `context` içinde
 istisna (`['exception' => $e]`) sınıf, mesaj, dosya, satır ve ilk 20 yığın
 çerçevesiyle gider (2.9.0).
 
+Satırlar biriktirilip tek istekte gönderilir, ama bekletilmez: `error` ve üstü
+satır **hemen** gider; diğerleri 100 satırda, en eski satır 10 saniyeyi
+geçince, istek sonunda ve **her kuyruk işinin sonunda** gider (servis
+sağlayıcı iş olaylarını kendisi dinler, ayar gerekmez). Her satır kendi
+zamanını taşır (`occurred_at`), yani geç giden satır da panelde olduğu saatte
+görünür. Kendi uzun yaşayan döngünüzde işin sonunda şunu çağırın:
+
+```php
+\Signalbird\Sdk\SignalbirdLogHandler::flushAll();
+```
+
+Gönderilemeyen paket uygulamanızı düşürmez; kaç satırın hangi seviyede
+kaybolduğu PHP'nin `error_log`'una tek satır olarak yazılır (mesaj gövdesi
+yazılmaz). Ayrıntı: CONTRACT §7.1.
+
 Laravel dışı PHP:
 
 ```php
